@@ -42,6 +42,11 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -Namespace SineAuto -Name Input -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
 [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 '@
 
 $script:Root = [System.Windows.Automation.AutomationElement]::RootElement
@@ -63,6 +68,41 @@ function Locate-Ui {
         [System.Windows.Automation.AutomationElement]::ClassNameProperty, 'reaperPluginHostWrapProc')
     $script:HostPane = $script:Win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $hostCond)
     if (-not $script:HostPane) { throw "SINE Player FX hosting pane not found. Open the SINE Player FX window (Mixer view)." }
+}
+
+function Ensure-ReaperForeground {
+    # Wheel events go to whatever window is under the cursor, so REAPER must
+    # be raised above anything covering it before we scroll. Restore if
+    # minimized, request foreground (with the Alt-tap trick Windows requires
+    # for permission), and as a last resort click REAPER's title bar.
+    $h = (Get-Process reaper -ErrorAction Stop).MainWindowHandle
+    if ($h -eq [IntPtr]::Zero) { throw "Could not find REAPER's main window handle." }
+
+    if ([SineAuto.Input]::IsIconic($h)) {
+        [SineAuto.Input]::ShowWindow($h, 9) | Out-Null   # SW_RESTORE
+        Start-Sleep -Milliseconds 300
+    }
+
+    foreach ($attempt in 1..3) {
+        [SineAuto.Input]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)    # Alt down
+        [SineAuto.Input]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)    # Alt up
+        [SineAuto.Input]::SetForegroundWindow($h) | Out-Null
+        Start-Sleep -Milliseconds 250
+        if ([SineAuto.Input]::GetForegroundWindow() -eq $h) { return }
+    }
+
+    # last resort: a real click on REAPER's title bar (raises the window)
+    $rect = $script:Win.Current.BoundingRectangle
+    $tx = [int]($rect.X + $rect.Width / 2)
+    $ty = [int]$rect.Y + 12
+    [SineAuto.Input]::SetCursorPos($tx, $ty) | Out-Null
+    Start-Sleep -Milliseconds 150
+    [SineAuto.Input]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)   # LEFTDOWN
+    [SineAuto.Input]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # LEFTUP
+    Start-Sleep -Milliseconds 250
+    if ([SineAuto.Input]::GetForegroundWindow() -eq $h) { return }
+
+    throw "Could not bring REAPER to the foreground - another window may be covering it. Move/raise REAPER manually and re-run."
 }
 
 function Get-MixerScan {
@@ -369,6 +409,9 @@ $mode = if ($Apply) { 'APPLYING' } else { 'DRY RUN (no changes - pass -Apply to 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
 "Locating SINE mixer..."
+Locate-Ui
+Ensure-ReaperForeground
+"REAPER focused."
 $scan = Get-MixerScan
 "Found $($scan.Strips.Count) visible mic strips. Scrolling to far left..."
 $idle = 0; $guard = 0
