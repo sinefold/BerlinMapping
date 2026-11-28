@@ -1,34 +1,38 @@
-# Set-SineMixerOutputs.ps1
+# Set-SineMixerOutputs.ps1 (v2 - fast)
 #
 # Automates the SINE Player mixer (inside REAPER's FX window) via Windows
-# UI Automation. It auto-scrolls the mixer, discovers every articulation group
-# (dynamically, via the "Merge" separator columns) and assigns each group's
-# mic strips to sequential stereo output pairs:
+# UI Automation. It auto-scrolls the mixer left-to-right in a single pass,
+# discovers articulation groups dynamically (via the "Merge" separator
+# columns) and assigns each group's mic strips to sequential stereo outputs:
 #
 #   articulation 1 -> 1/2 out, articulation 2 -> 3/4 out, ...
 #   articulation 16 -> 31/32 out
 #
-# Only the SINE Player mixer's out-channel selectors are touched; strips that
-# are already correct are left alone.
+# v2 speed notes:
+#   - scans are scoped to the FX plugin host pane with server-side property
+#     conditions (no full REAPER tree enumeration)
+#   - a single rightward walk does survey + apply + verify (group index is
+#     tracked incrementally; every strip is verified the moment it is set)
+#   - larger scroll steps and shorter, poll-based waits
 #
 # Usage:
-#   .\Set-SineMixerOutputs.ps1            # dry run: survey + plan, no changes
-#   .\Set-SineMixerOutputs.ps1 -Apply     # survey, apply, verify
+#   .\Set-SineMixerOutputs.ps1            # dry run: walk + plan, no changes
+#   .\Set-SineMixerOutputs.ps1 -Apply     # walk, set, verify
 #
 # Optional:
 #   -GroupSize 3    force N mics per articulation (ignore Merge separators)
 #   -StartPair 2   first articulation starts on pair 2 (3/4 out) instead of 1
-#   -ScrollNotches 4   horizontal scroll step (wheel notches) during the walk
+#   -ScrollNotches 8   horizontal scroll step (wheel notches) during the walk
 #
 # Requirements: REAPER open with the SINE Player FX window showing its Mixer
-# view. The script moves the mouse pointer (only to deliver wheel-scrolls over
-# the mixer; no clicks are sent except UIA menu-item invocations).
+# view. The script moves the mouse pointer (wheel-scrolls over the mixer;
+# menu items are invoked through UI Automation).
 
 param(
     [switch]$Apply,
     [int]$GroupSize = 0,        # 0 = auto-detect groups via Merge separator columns
     [int]$StartPair = 1,        # 1 => first articulation gets "1/2 out"
-    [int]$ScrollNotches = 4,    # wheel notches per scroll step
+    [int]$ScrollNotches = 8,    # wheel notches per scroll step (~56 px each)
     [int]$MaxGroups = 16        # never more than 16 articulations (31/32 out limit)
 )
 
@@ -40,103 +44,131 @@ Add-Type -Namespace SineAuto -Name Input -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
 '@
 
+$script:Root = [System.Windows.Automation.AutomationElement]::RootElement
+$script:Win  = $null
+$script:HostPane = $null
+
 # ============================================================
-# UI Automation helpers
+# Scanning (scoped, fast)
 # ============================================================
 
 function Get-ReaperPid { return (Get-Process reaper -ErrorAction Stop).Id }
 
-function Get-MixerScan {
-    # One fresh scan of the SINE mixer area.
-    # Returns strips (mic columns with out-channel combos) and merge
-    # separator X positions, plus the Y used for wheel-scroll hovering.
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
+function Locate-Ui {
     $procCond = New-Object System.Windows.Automation.PropertyCondition(
         [System.Windows.Automation.AutomationElement]::ProcessIdProperty, (Get-ReaperPid))
-    $win = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $procCond)
-    if (-not $win) { throw "REAPER main window not found." }
+    $script:Win = $script:Root.FindFirst([System.Windows.Automation.TreeScope]::Children, $procCond)
+    if (-not $script:Win) { throw "REAPER main window not found." }
+    $hostCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ClassNameProperty, 'reaperPluginHostWrapProc')
+    $script:HostPane = $script:Win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $hostCond)
+    if (-not $script:HostPane) { throw "SINE Player FX hosting pane not found. Open the SINE Player FX window (Mixer view)." }
+}
 
-    $all = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-                        [System.Windows.Automation.Condition]::TrueCondition)
+function Get-MixerScan {
+    # Scoped scan: only the plugin host pane, with server-side conditions.
+    if (-not $script:HostPane) { Locate-Ui }
 
+    $comboCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)
     $strips = @()
-    $merges = @()
-    $hoverY = 0
-    $hoverH = 0
-
-    foreach ($el in $all) {
-        try { $type = $el.Current.ControlType.ProgrammaticName } catch { continue }
-        try { $r = $el.Current.BoundingRectangle } catch { continue }
-        if ($r.Width -eq 0 -and $r.Height -eq 0) { continue }
-
-        if ($type -eq 'ControlType.ComboBox') {
-            $v = ''
-            try { $v = ($el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value } catch {}
+    foreach ($el in $script:HostPane.FindAll([System.Windows.Automation.TreeScope]::Descendants, $comboCond)) {
+        try {
+            $v = ($el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value
             if ($v -match '^\d+/\d+ out$') {
-                # mic column label (Text element just above the combo), for reporting
-                $label = ''
-                try {
-                    $txtCond = New-Object System.Windows.Automation.AndCondition(
-                        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)),
-                        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty, $r)))
-                } catch {}
-                $strips += [pscustomobject]@{
-                    X = [int]$r.X; V = $v; El = $el; Label = ''
-                }
+                $strips += [pscustomobject]@{ X = [int]$el.Current.BoundingRectangle.X; V = $v; El = $el }
             }
-        }
-        elseif ($type -eq 'ControlType.Button' -and $el.Current.Name -eq 'Merge') {
-            $merges += [int]$r.X
-        }
-        elseif (($type -eq 'ControlType.Button') -and ($el.Current.Name -eq 'ON' -or $el.Current.Name -eq 'OFF') -and $r.X -gt 600 -and $hoverY -eq 0) {
-            # wheel over this row scrolls the mixer horizontally (verified live)
-            $hoverY = [int]$r.Y
-            $hoverH = [int]$r.Height
-        }
+        } catch {}
     }
-
     if ($strips.Count -eq 0) {
-        throw "No mic strips found. Is the SINE Player mixer visible in a REAPER FX window?"
+        # the FX window may have been reopened - relocate once and retry
+        Locate-Ui
+        foreach ($el in $script:HostPane.FindAll([System.Windows.Automation.TreeScope]::Descendants, $comboCond)) {
+            try {
+                $v = ($el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value
+                if ($v -match '^\d+/\d+ out$') {
+                    $strips += [pscustomobject]@{ X = [int]$el.Current.BoundingRectangle.X; V = $v; El = $el }
+                }
+            } catch {}
+        }
+        if ($strips.Count -eq 0) {
+            throw "No mic strips found. Is the SINE Player mixer visible in a REAPER FX window?"
+        }
     }
     $strips = $strips | Sort-Object X
-    return @{
-        Strips = $strips
-        Merges = ($merges | Sort-Object -Unique)
-        HoverY = $hoverY + $hoverH - 1   # bottom edge of the ON/OFF row
+
+    $merges = @()
+    $mergeCond = New-Object System.Windows.Automation.AndCondition(
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Merge')))
+    foreach ($el in $script:HostPane.FindAll([System.Windows.Automation.TreeScope]::Descendants, $mergeCond)) {
+        $merges += [int]$el.Current.BoundingRectangle.X
     }
+
+    # hover Y for wheel scrolling: the ON/OFF row of a mic strip
+    $hoverY = 0
+    $onCond = New-Object System.Windows.Automation.OrCondition(
+        (New-Object System.Windows.Automation.AndCondition(
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'ON')))),
+        (New-Object System.Windows.Automation.AndCondition(
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'OFF')))))
+    $onEl = $script:HostPane.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $onCond)
+    if ($onEl) {
+        $r = $onEl.Current.BoundingRectangle
+        $hoverY = [int]$r.Y + [int]$r.Height - 1
+    }
+
+    return @{ Strips = $strips; Merges = ($merges | Sort-Object -Unique); HoverY = $hoverY }
 }
 
 function Get-PositionSig($scan) {
-    # positions only - values are ignored so movement detection stays valid
-    # while we are changing combo values
+    # positions only - values ignored so movement detection stays valid
+    # while combo values are being changed
     return (($scan.Strips | ForEach-Object { $_.X }) -join ',')
 }
 
+# ============================================================
+# Scrolling
+# ============================================================
+
 function Invoke-MixerScroll {
-    # Sends wheel events over the ON/OFF row to scroll the mixer horizontally.
+    # Wheel over the ON/OFF row scrolls the mixer horizontally
+    # (verified: no control there swallows wheel events).
     #   $notches > 0  -> scroll RIGHT (content moves left)
     #   $notches < 0  -> scroll LEFT
     param($scan, [int]$notches)
 
     $x = [int](($scan.Strips[0].X + $scan.Strips[-1].X) / 2)
     [SineAuto.Input]::SetCursorPos($x, $scan.HoverY) | Out-Null
-    Start-Sleep -Milliseconds 150
-    # plain vertical wheel: down (negative) = right, up (positive) = left
+    Start-Sleep -Milliseconds 100
     [SineAuto.Input]::mouse_event(0x0800, 0, 0, -120 * $notches, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 550
+    Start-Sleep -Milliseconds 500   # SINE animates its scroll; callers re-scan until stable
+}
+
+function Get-StableScan {
+    # Scans only after the viewport has stopped moving (scroll animation,
+    # end-of-content rubber-band bounce). Two consecutive agreeing scans.
+    $s1 = Get-MixerScan
+    $s2 = Get-MixerScan
+    $tries = 0
+    while ((Get-PositionSig $s1) -ne (Get-PositionSig $s2) -and $tries -lt 4) {
+        $tries++
+        Start-Sleep -Milliseconds 250
+        $s1 = $s2
+        $s2 = Get-MixerScan
+    }
+    return $s2
 }
 
 function Measure-ScrollDelta {
-    # Scrolls one notch right and measures how far content moved (px).
-    # Returns 0 if nothing moved (whole mixer already visible).
+    # Scrolls one notch right, measures content movement (px). Returns 0 if
+    # nothing moved (the whole mixer already fits in one view).
     $a = Get-MixerScan
     Invoke-MixerScroll $a 1
     $b = Get-MixerScan
-    $sigA = Get-PositionSig $a
-    $sigB = Get-PositionSig $b
-    if ($sigA -eq $sigB) { return 0 }
-
-    # align from the right: the old rightmost strips are still present, moved left
+    if ((Get-PositionSig $a) -eq (Get-PositionSig $b)) { return 0 }
     $A = $a.Strips; $B = $b.Strips
     for ($j = $B.Count - 1; $j -ge 1; $j--) {
         for ($i = $A.Count - 1; $i -ge 1; $i--) {
@@ -151,345 +183,273 @@ function Measure-ScrollDelta {
 }
 
 # ============================================================
-# Combo setting
+# Combo setting (poll-based waits)
 # ============================================================
 
 function Set-OutCombo {
-    # Sets a strip's out-channel combo to $desired (e.g. "3/4 out").
-    # Expands the combo; the JUCE popup appears as a new top-level window;
-    # invokes the matching menu item; verifies the resulting value.
     param($strip, [string]$desired)
 
     $current = ''
     try { $current = ($strip.El.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value } catch {}
     if ($current -eq $desired) { return @{ Ok = $true; Detail = 'already set' } }
 
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $proc = Get-ReaperPid
     $procCond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $proc)
-    $before = @($root.FindAll([System.Windows.Automation.TreeScope]::Children, $procCond)) |
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, (Get-ReaperPid))
+    $before = @($script:Root.FindAll([System.Windows.Automation.TreeScope]::Children, $procCond)) |
               ForEach-Object { $_.Current.NativeWindowHandle }
 
     $ec = $strip.El.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
     $ec.Expand()
-    Start-Sleep -Milliseconds 450
 
-    # find the desired menu item in the newly-appeared popup window(s)
-    $item = $null
-    $seen = @()
-    $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $procCond)
-    foreach ($w in $wins) {
-        if ($before -contains $w.Current.NativeWindowHandle) { continue }
-        $items = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-            (New-Object System.Windows.Automation.PropertyCondition(
-                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-                [System.Windows.Automation.ControlType]::MenuItem)))
-        foreach ($it in $items) {
-            $seen += $it.Current.Name
-            if ($it.Current.Name -eq $desired) { $item = $it; break }
+    # poll briefly for the JUCE popup window to appear (usually < 150 ms)
+    $popup = $null
+    foreach ($wait in @(150, 150, 150, 200, 200)) {
+        Start-Sleep -Milliseconds $wait
+        $wins = $script:Root.FindAll([System.Windows.Automation.TreeScope]::Children, $procCond)
+        foreach ($w in $wins) {
+            if ($before -contains $w.Current.NativeWindowHandle) { continue }
+            if (-not $popup -or $w.Current.NativeWindowHandle -ne $popup.Current.NativeWindowHandle) { $popup = $w; break }
         }
-        if ($item) { break }
+        if ($popup) { break }
     }
-    if (-not $item) {
-        # fallback: match "N/N out" pattern regardless of exact wording
-        foreach ($name in $seen) {
-            if ($name -match 'out' -and $name.Trim() -like "$desired*") {
-                # re-find the element for this name
-                $wins2 = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $procCond)
-                foreach ($w in $wins2) {
-                    if ($before -contains $w.Current.NativeWindowHandle) { continue }
-                    $items2 = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-                        (New-Object System.Windows.Automation.PropertyCondition(
-                            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-                            [System.Windows.Automation.ControlType]::MenuItem)))
-                    foreach ($it in $items2) { if ($it.Current.Name -eq $name) { $item = $it; break } }
-                    if ($item) { break }
-                }
-                if ($item) { break }
-            }
-        }
-    }
-
-    if (-not $item) {
+    if (-not $popup) {
         try { $ec.Collapse() } catch {}
-        return @{ Ok = $false; Detail = "popup item '$desired' not found (items: $($seen -join '; '))" }
+        return @{ Ok = $false; Detail = "popup did not appear for '$desired'" }
+    }
+
+    # find and invoke the desired menu item in the popup
+    $itemCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)
+    $item = $null
+    $items = $popup.FindAll([System.Windows.Automation.TreeScope]::Descendants, $itemCond)
+    foreach ($it in $items) { if ($it.Current.Name -eq $desired) { $item = $it; break } }
+    if (-not $item) {
+        # fallback: match "N/N out" regardless of exact wording
+        foreach ($it in $items) {
+            if ($it.Current.Name -match 'out' -and $it.Current.Name.Trim() -like "$desired*") { $item = $it; break }
+        }
+    }
+    if (-not $item) {
+        $names = ($items | ForEach-Object { $_.Current.Name }) -join '; '
+        try { $ec.Collapse() } catch {}
+        return @{ Ok = $false; Detail = "popup item '$desired' not found (items: $names)" }
     }
 
     ($item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
-    Start-Sleep -Milliseconds 350
 
-    $now = ''
-    try { $now = ($strip.El.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value } catch {}
-    if ($now -eq $desired) { return @{ Ok = $true; Detail = "$current -> $now" } }
+    # poll briefly for the value to land
+    foreach ($wait in @(100, 100, 200, 200)) {
+        Start-Sleep -Milliseconds $wait
+        $now = ''
+        try { $now = ($strip.El.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value } catch {}
+        if ($now -eq $desired) { return @{ Ok = $true; Detail = "$current -> $now" } }
+    }
     try { $ec.Collapse() } catch {}
     return @{ Ok = $false; Detail = "selection failed (still '$now', wanted '$desired')" }
 }
 
 # ============================================================
-# Survey / apply / verify passes
+# Single rightward pass: survey + apply + verify
 # ============================================================
 
-$script:GlobalStrips = @()   # accumulated strips: Abs (absolute content X), V
-$script:GlobalMerges = @()   # accumulated merge separators: Abs
-$script:Offset = 0           # current scroll offset (content px scrolled right)
+$script:GlobalStrips = @()   # known strips: Abs (absolute content X)
+$script:GlobalMerges = @()   # known merge separators: Abs
+$script:Handled     = @()    # abs positions already processed
+$script:Offset      = 0
+$script:GroupIdx    = 0
+$script:MicsInGroup = 0
+$script:LastStripAbs = $null
+$script:PlanRows    = @()    # for the final report
+$script:ClipGuard   = 0
 
 function Sync-Offset($scan) {
-    # Re-syncs the scroll offset against already-known global strips, killing
-    # cumulative drift. For each visible unclipped strip, every known global
-    # strip proposes a candidate offset (Abs - X); the true offset is the one
-    # the most strips agree on. Requires at least 2 agreeing strips, else the
-    # current offset is kept.
+    # Re-sync the scroll offset against known strips (kills cumulative drift):
+    # the true offset is the one the most visible strips agree on.
     if ($script:GlobalStrips.Count -eq 0) { return }
     $votes = @{}
     foreach ($s in $scan.Strips) {
         if ($s.X -lt $script:ClipGuard) { continue }
         foreach ($g in $script:GlobalStrips) {
             $cand = $g.Abs - $s.X
-            if ([math]::Abs($cand - $script:Offset) -gt 300) { continue }
+            if ([math]::Abs($cand - $script:Offset) -gt 520) { continue }
             if (-not $votes.ContainsKey($cand)) { $votes[$cand] = 0 }
             $votes[$cand]++
         }
     }
-    $best = $null; $bestCount = 0
+    $best = $null; $bestCount = 0; $bestDist = [double]::MaxValue
     foreach ($k in $votes.Keys) {
-        if ($votes[$k] -gt $bestCount) { $bestCount = $votes[$k]; $best = $k }
-    }
-    if ($bestCount -ge 2) { $script:Offset = $best }
-}
-
-function Register-Scan($scan) {
-    # add any not-yet-seen strips/merges, identified by absolute position.
-    # strips clipped at the left viewport edge (frozen X) are skipped - they
-    # were necessarily recorded earlier, while fully visible.
-    Sync-Offset $scan
-    $clipGuard = $script:ClipGuard
-    foreach ($s in $scan.Strips) {
-        if ($s.X -lt $clipGuard) { continue }
-        $abs = $s.X + $script:Offset
-        $known = $false
-        foreach ($g in $script:GlobalStrips) { if ([math]::Abs($g.Abs - $abs) -le 12) { $known = $true; break } }
-        if (-not $known) {
-            $script:GlobalStrips += [pscustomobject]@{ Abs = $abs; V = $s.V }
+        if ($votes[$k] -lt 2) { continue }
+        $dist = [math]::Abs($k - $script:Offset)
+        # among equally-voted candidates, the one closest to the scroll
+        # estimate wins - uniform strip spacing makes +/-column offsets vote
+        # just as strongly as the true one
+        if ($votes[$k] -gt $bestCount -or ($votes[$k] -eq $bestCount -and $dist -lt $bestDist)) {
+            $bestCount = $votes[$k]; $best = $k; $bestDist = $dist
         }
     }
+    if ($best -ne $null) { $script:Offset = $best }
+}
+
+$processView = {
+    param($scan)
+    Sync-Offset $scan
+
+    # register newly visible merge separators (they define group boundaries)
     foreach ($m in $scan.Merges) {
-        if ($m -lt $clipGuard) { continue }
+        if ($m -lt $script:ClipGuard) { continue }
         $abs = $m + $script:Offset
         $known = $false
-        foreach ($g in $script:GlobalMerges) { if ([math]::Abs($g - $abs) -le 12) { $known = $true; break } }
+        foreach ($g in $script:GlobalMerges) { if ([math]::Abs($g - $abs) -le 24) { $known = $true; break } }
         if (-not $known) { $script:GlobalMerges += $abs }
     }
-}
 
-function Walk-Mixer {
-    # Walks the mixer in one direction, calling $body for each view.
-    #   $right = $true  : far-left  -> far-right
-    #   $right = $false : far-right -> far-left
-    # Returns after the far end is reached (no movement twice).
-    param([scriptblock]$body, [bool]$right, [int]$stepNotches, $delta)
+    # process strips left to right; new strips only ever appear at the right
+    foreach ($s in $scan.Strips) {
+        if ($s.X -lt $script:ClipGuard) { continue }   # clipped remnant, handled earlier
+        $abs = $s.X + $script:Offset
 
-    $idle = 0
-    $guard = 0
-    while ($idle -lt 2 -and $guard -lt 120) {
-        $guard++
-        $scan = Get-MixerScan
-        & $body $scan
-        $sigBefore = Get-PositionSig $scan
-        $notches = $stepNotches
-        if (-not $right) { $notches = -$stepNotches }
-        Invoke-MixerScroll $scan $notches
-        $after = Get-MixerScan
-        if ((Get-PositionSig $after) -eq $sigBefore) {
-            $idle++
+        $done = $false
+        foreach ($h in $script:Handled) { if ([math]::Abs($h - $abs) -le 24) { $done = $true; break } }
+        if ($done) { continue }
+
+        # sanity: positions must advance left-to-right across the walk
+        if ($null -ne $script:LastStripAbs -and $abs -lt ($script:LastStripAbs - 30)) {
+            continue   # offset glitch; Sync-Offset will re-converge on a later view
+        }
+
+        # ---- group bookkeeping ----
+        $newGroup = $false
+        if ($null -eq $script:LastStripAbs) {
+            $script:GroupIdx = 1
+        }
+        elseif ($GroupSize -gt 0) {
+            if ($script:MicsInGroup -ge $GroupSize) { $newGroup = $true }
         }
         else {
-            $idle = 0
-            $dir = 1
-            if (-not $right) { $dir = -1 }
-            $script:Offset += $dir * $delta * $stepNotches
+            foreach ($g in $script:GlobalMerges) {
+                if ($g -gt $script:LastStripAbs -and $g -lt $abs) { $newGroup = $true; break }
+            }
         }
+        if ($newGroup -or $script:GroupIdx -eq 0) {
+            $script:GroupIdx++
+            $script:MicsInGroup = 0
+        }
+        $script:MicsInGroup++
+
+        $pair = $StartPair + $script:GroupIdx - 1
+        if ($pair -gt $MaxGroups) {
+            throw "Articulation group $script:GroupIdx would need output pair $pair, beyond the $MaxGroups-group limit (31/32 out). Aborting."
+        }
+        $desired = "{0}/{1} out" -f (2 * $pair - 1), (2 * $pair)
+
+        # ---- register + set ----
+        $script:GlobalStrips += [pscustomobject]@{ Abs = $abs }
+        if ($Apply) {
+            $res = Set-OutCombo $s $desired
+            if (-not $res.Ok) { throw "Failed at mic @abs$abs : $($res.Detail)" }
+            $cur = $desired
+        }
+        else {
+            $cur = $s.V
+        }
+
+        $script:PlanRows += [pscustomobject]@{
+            Group = $script:GroupIdx; Abs = $abs; Current = $cur; Desired = $desired
+        }
+        $script:Handled += $abs
+        $script:LastStripAbs = $abs
     }
 }
 
-# ---------- 1. scroll to far left ----------
+# ============================================================
+# Main
+# ============================================================
+
+$mode = if ($Apply) { 'APPLYING' } else { 'DRY RUN (no changes - pass -Apply to change)' }
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 
 "Locating SINE mixer..."
 $scan = Get-MixerScan
-$script:ClipGuard = $scan.Strips[0].X - 10   # left edge of unclipped content
-"Found $($scan.Strips.Count) visible mic strips. Scrolling mixer to far left..."
+"Found $($scan.Strips.Count) visible mic strips. Scrolling to far left..."
 $idle = 0; $guard = 0
 while ($idle -lt 2 -and $guard -lt 40) {
     $guard++
     $sigBefore = Get-PositionSig $scan
     Invoke-MixerScroll $scan (-1 * $ScrollNotches)
-    $after = Get-MixerScan
+    $after = Get-StableScan
     if ((Get-PositionSig $after) -eq $sigBefore) { $idle++ } else { $idle = 0; $scan = $after }
 }
-$script:ClipGuard = $scan.Strips[0].X - 10   # recalibrate: true far-left position
+$script:ClipGuard = $scan.Strips[0].X - 10   # left edge of unclipped content
 "Mixer at far left."
 
-# ---------- 2. measure the scroll step ----------
-
 $delta = Measure-ScrollDelta
-if ($delta -eq 0) {
-    "Mixer fits in one view - no scrolling needed."
-    $script:Offset = 0
-} else {
+$script:Offset = 0
+if ($delta -gt 0) {
     "Scroll step: ~$delta px per wheel notch."
-    # return to the far-left position so nothing is left clipped below the guard
+    # return to the far-left position (the measurement scrolled one notch)
     $back = Get-MixerScan
     Invoke-MixerScroll $back -1
-    $script:Offset = 0
-    $check = Get-MixerScan
-    if ((Get-PositionSig $check) -eq (Get-PositionSig $back)) {
+    if ((Get-PositionSig (Get-MixerScan)) -eq (Get-PositionSig $back)) {
         throw "Could not scroll back to the mixer's left edge after measuring."
     }
+} else {
+    "Mixer fits in one view - no scrolling needed."
 }
 
-# ---------- 3. survey pass (record everything) ----------
-
-"Surveying mixer contents..."
-Register-Scan (Get-MixerScan)
+# ---- single rightward pass ----
+$viewCount = 0
+if ($delta -eq 0) {
+    & $processView (Get-MixerScan)
+} else {
+    $idle = 0; $guard = 0
+    while ($idle -lt 2 -and $guard -lt 60) {
+        $guard++
+        $scan = Get-StableScan
+        $viewCount++
+        & $processView $scan
+        $sigBefore = Get-PositionSig $scan
+        Invoke-MixerScroll $scan $ScrollNotches
+        $after = Get-StableScan
+        if ((Get-PositionSig $after) -eq $sigBefore) { $idle++ }
+        else { $script:Offset += $delta * $ScrollNotches }
+    }
+}
 if ($delta -gt 0) {
-    Walk-Mixer -right $true -stepNotches $ScrollNotches -delta $delta -body {
-        param($s)
-        Register-Scan $s
-    }
-}
-$script:GlobalStrips = $script:GlobalStrips | Sort-Object Abs
-$script:GlobalMerges = $script:GlobalMerges | Sort-Object -Unique
-"Survey complete: $($script:GlobalStrips.Count) mic strips, $($script:GlobalMerges.Count) merge separators."
-
-# ---------- 4. build groups and the assignment plan ----------
-
-$groupSizes = @()
-$groups = @()
-$current = @()
-foreach ($s in $script:GlobalStrips) {
-    if ($GroupSize -gt 0) {
-        if ($current.Count -eq $GroupSize) { $groups += ,@($current); $current = @() }
-    }
-    else {
-        if ($current.Count) {
-            $sep = $script:GlobalMerges | Where-Object { $_ -gt $current[-1].Abs -and $_ -lt $s.Abs }
-            if ($sep) { $groups += ,@($current); $current = @() }
-        }
-    }
-    $current += $s
-}
-if ($current.Count) { $groups += ,@($current) }
-
-if ($groups.Count -gt $MaxGroups) {
-    throw "Found $($groups.Count) articulation groups - more than the $MaxGroups supported (output pairs would exceed 31/32 out). Aborting before any changes."
-}
-
-$plan = @()   # one row per strip: Abs, Current, Desired
-$g = 0
-foreach ($grp in $groups) {
-    $g++
-    $pair = $StartPair + $g - 1
-    $desired = "{0}/{1} out" -f (2 * $pair - 1), (2 * $pair)
-    foreach ($s in $grp) {
-        $plan += [pscustomobject]@{ Abs = $s.Abs; Current = $s.V; Desired = $desired; Group = $g }
+    # restore the view to the far left, where it started
+    $idle = 0; $guard = 0
+    while ($idle -lt 2 -and $guard -lt 40) {
+        $guard++
+        $sc = Get-StableScan
+        $sigB = Get-PositionSig $sc
+        Invoke-MixerScroll $sc (-1 * $ScrollNotches)
+        $aft = Get-StableScan
+        if ((Get-PositionSig $aft) -eq $sigB) { $idle++ }
     }
 }
 
-# ---------- 5. report ----------
-
-$mode = if ($Apply) { 'APPLYING' } else { 'DRY RUN (no changes - pass -Apply to change)' }
+# ---- report ----
 ""
 "=== SINE mixer output assignment ($mode) ==="
-$sizeStr = ($groups | ForEach-Object { $_.Count }) -join ', '
-"Articulation groups: $($groups.Count)   (mics per group: $sizeStr)"
+"Walked $viewCount views, $($script:PlanRows.Count) mic strips total."
 ""
-foreach ($grpIdx in 1..$groups.Count) {
-    $pair = $StartPair + $grpIdx - 1
+foreach ($g in (($script:PlanRows | Select-Object -ExpandProperty Group | Sort-Object -Unique))) {
+    $pair = $StartPair + $g - 1
     $desired = "{0}/{1} out" -f (2 * $pair - 1), (2 * $pair)
-    "Group $grpIdx  ->  $desired"
-    foreach ($p in ($plan | Where-Object Group -eq $grpIdx)) {
+    $rows = $script:PlanRows | Where-Object Group -eq $g
+    "Group $g  ->  $desired  ($($rows.Count) mics)"
+    foreach ($p in $rows) {
         $mark = if ($p.Current -ne $p.Desired) { '  *' } else { '   ' }
         "$mark  mic @x$($p.Abs): '$($p.Current)' -> '$($p.Desired)'"
     }
 }
 ""
-$needCount = ($plan | Where-Object { $_.Current -ne $_.Desired }).Count
-"$needCount of $($plan.Count) strips need changing."
-
-# ---------- 6. apply ----------
-
+$wrong = ($script:PlanRows | Where-Object { $_.Current -ne $_.Desired }).Count
 if ($Apply) {
-    ""
-    "Applying..."
-    $script:DesiredByAbs = @{}
-    foreach ($p in $plan) { $script:DesiredByAbs[[int]$p.Abs] = $p.Desired }
-
-    $setFailures = @()
-    $applyBody = {
-        param($s)
-        Sync-Offset $s
-        foreach ($strip in $s.Strips) {
-            if ($strip.X -lt $script:ClipGuard) { continue }   # clipped remnant, already handled
-            $abs = $strip.X + $script:Offset
-            $match = $null
-            foreach ($key in $script:DesiredByAbs.Keys) {
-                if ([math]::Abs($key - $abs) -le 12) { $match = $script:DesiredByAbs[$key]; break }
-            }
-            if (-not $match) { continue }
-            $cur = ''
-            try { $cur = ($strip.El.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value } catch {}
-            if ($cur -ne $match) {
-                $res = Set-OutCombo $strip $match
-                if (-not $res.Ok) { $setFailures += "mic @abs$abs : $($res.Detail)" }
-            }
-        }
-    }
-
-    # we are currently at the far right (end of survey); walk back left
-    Walk-Mixer -right $false -stepNotches $ScrollNotches -delta $delta -body $applyBody
-
-    # ---------- 7. verify ----------
-    "Verifying..."
-    $script:BadVerifies = @()
-    $verifyBody = {
-        param($s)
-        Sync-Offset $s
-        foreach ($strip in $s.Strips) {
-            if ($strip.X -lt $script:ClipGuard) { continue }
-            $abs = $strip.X + $script:Offset
-            $match = $null
-            foreach ($key in $script:DesiredByAbs.Keys) {
-                if ([math]::Abs($key - $abs) -le 12) { $match = $script:DesiredByAbs[$key]; break }
-            }
-            if (-not $match) { continue }
-            $cur = ''
-            try { $cur = ($strip.El.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value } catch {}
-            if ($cur -ne $match) { $script:BadVerifies += "mic @abs$abs : is '$cur', wanted '$match'" }
-        }
-    }
-    if ($delta -gt 0) {
-        Walk-Mixer -right $true -stepNotches $ScrollNotches -delta $delta -body $verifyBody
-        # restore the view to the far left, where it started
-        $idle = 0; $guard = 0
-        while ($idle -lt 2 -and $guard -lt 40) {
-            $guard++
-            $sc = Get-MixerScan
-            $sigB = Get-PositionSig $sc
-            Invoke-MixerScroll $sc (-1 * $ScrollNotches)
-            $aft = Get-MixerScan
-            if ((Get-PositionSig $aft) -eq $sigB) { $idle++ } else { $idle = 0 }
-        }
+    if ($wrong -eq 0) {
+        "SUCCESS: all $($script:PlanRows.Count) mic strips verified on their intended outputs. ($([int]$sw.Elapsed.TotalSeconds)s)"
     } else {
-        & $verifyBody (Get-MixerScan)
-    }
-
-    ""
-    if ($setFailures.Count -eq 0 -and $script:BadVerifies.Count -eq 0) {
-        "SUCCESS: all $($plan.Count) mic strips are on their intended outputs."
-    } else {
-        if ($setFailures.Count) { "Set failures:"; $setFailures | ForEach-Object { "  $_" } }
-        if ($script:BadVerifies.Count) { "Verification failures:"; $script:BadVerifies | ForEach-Object { "  $_" } }
+        "INCOMPLETE: $wrong strips could not be verified correct. Review the * lines above. ($([int]$sw.Elapsed.TotalSeconds)s)"
     }
 } else {
-    "Re-run with -Apply to make the changes."
+    "$wrong of $($script:PlanRows.Count) strips need changing. Re-run with -Apply. ($([int]$sw.Elapsed.TotalSeconds)s)"
 }
