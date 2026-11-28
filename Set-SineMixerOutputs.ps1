@@ -203,19 +203,29 @@ function Get-StableScan {
 }
 
 function Measure-ScrollDelta {
-    # Scrolls one notch right, measures content movement (px). Returns 0 if
-    # nothing moved (the whole mixer already fits in one view).
-    $a = Get-MixerScan
+    # Scrolls right and measures the settled content movement (px). Returns 0
+    # only if a 1-notch AND a 3-notch wheel both fail to move anything (the
+    # whole mixer already fits in one view). Stable scans are used so the
+    # measurement can't catch SINE's scroll animation mid-flight.
+    $a = Get-StableScan
     Invoke-MixerScroll $a 1
-    $b = Get-MixerScan
-    if ((Get-PositionSig $a) -eq (Get-PositionSig $b)) { return 0 }
+    $b = Get-StableScan
+    $notchesUsed = 1
+    if ((Get-PositionSig $a) -eq (Get-PositionSig $b)) {
+        # one notch can get lost occasionally - confirm with a bigger wheel
+        Invoke-MixerScroll $b 3
+        $c = Get-StableScan
+        if ((Get-PositionSig $b) -eq (Get-PositionSig $c)) { return 0 }
+        $b = $c
+        $notchesUsed = 3
+    }
     $A = $a.Strips; $B = $b.Strips
     for ($j = $B.Count - 1; $j -ge 1; $j--) {
         for ($i = $A.Count - 1; $i -ge 1; $i--) {
             if ($A[$i].V -eq $B[$j].V -and $A[$i-1].V -eq $B[$j-1].V) {
                 $d1 = $A[$i].X - $B[$j].X
                 $d2 = $A[$i-1].X - $B[$j-1].X
-                if ($d1 -eq $d2 -and $d1 -gt 0 -and $d1 -lt 200) { return $d1 }
+                if ($d1 -eq $d2 -and $d1 -gt 0 -and $d1 -lt 200 * $notchesUsed) { return [int]($d1 / $notchesUsed) }
             }
         }
     }
@@ -303,31 +313,44 @@ $script:PlanRows    = @()    # for the final report
 $script:ClipGuard   = 0
 
 function Sync-Offset($scan) {
-    # Re-sync the scroll offset against known strips (kills cumulative drift):
-    # the true offset is the one the most visible strips agree on.
+    # Re-syncs the scroll offset against known strips.
+    # The deterministic estimate (scroll step x notches) is accurate to a few
+    # px, so the primary search is a tight window around it: the vote only
+    # refines small drift. Free wide searching is NOT safe: SINE's uniform
+    # column grid re-aligns exactly at group-span shifts, and those spurious
+    # candidates can out-vote the true offset (seen live on 2-mic instruments
+    # where a 2-group shift matched 11 of 13 strips exactly).
+    # If the tight window finds nothing (real desync, e.g. end-of-content
+    # bounce), widen progressively; wider rings break ties by weighted score
+    # (value agreement counts 3x), then vote count, then closeness to the
+    # estimate.
     if ($script:GlobalStrips.Count -eq 0) { return }
-    $votes = @{}
-    foreach ($s in $scan.Strips) {
-        if ($s.X -lt $script:ClipGuard) { continue }
-        foreach ($g in $script:GlobalStrips) {
-            $cand = $g.Abs - $s.X
-            if ([math]::Abs($cand - $script:Offset) -gt 520) { continue }
-            if (-not $votes.ContainsKey($cand)) { $votes[$cand] = 0 }
-            $votes[$cand]++
+
+    foreach ($window in @(12, 60, 200, 600, 1500)) {
+        $scores = @{}   # candidate -> weighted score (value matches count 3x)
+        $counts = @{}   # candidate -> plain vote count
+        foreach ($s in $scan.Strips) {
+            if ($s.X -lt $script:ClipGuard) { continue }
+            foreach ($g in $script:GlobalStrips) {
+                $cand = $g.Abs - $s.X
+                if ([math]::Abs($cand - $script:Offset) -gt $window) { continue }
+                if (-not $scores.ContainsKey($cand)) { $scores[$cand] = 0; $counts[$cand] = 0 }
+                if ($g.V -and $g.V -eq $s.V) { $scores[$cand] += 3 } else { $scores[$cand] += 1 }
+                $counts[$cand]++
+            }
         }
-    }
-    $best = $null; $bestCount = 0; $bestDist = [double]::MaxValue
-    foreach ($k in $votes.Keys) {
-        if ($votes[$k] -lt 2) { continue }
-        $dist = [math]::Abs($k - $script:Offset)
-        # among equally-voted candidates, the one closest to the scroll
-        # estimate wins - uniform strip spacing makes +/-column offsets vote
-        # just as strongly as the true one
-        if ($votes[$k] -gt $bestCount -or ($votes[$k] -eq $bestCount -and $dist -lt $bestDist)) {
-            $bestCount = $votes[$k]; $best = $k; $bestDist = $dist
+        $best = $null; $bestScore = 0; $bestCount = 0; $bestDist = [double]::MaxValue
+        foreach ($k in $scores.Keys) {
+            if ($counts[$k] -lt 2) { continue }
+            $dist = [math]::Abs($k - $script:Offset)
+            if (($scores[$k] -gt $bestScore) -or
+                ($scores[$k] -eq $bestScore -and $counts[$k] -gt $bestCount) -or
+                ($scores[$k] -eq $bestScore -and $counts[$k] -eq $bestCount -and $dist -lt $bestDist)) {
+                $bestScore = $scores[$k]; $bestCount = $counts[$k]; $best = $k; $bestDist = $dist
+            }
         }
+        if ($best -ne $null) { $script:Offset = $best; return }
     }
-    if ($best -ne $null) { $script:Offset = $best }
 }
 
 $processView = {
@@ -383,7 +406,11 @@ $processView = {
         $desired = "{0}/{1} out" -f (2 * $pair - 1), (2 * $pair)
 
         # ---- register + set ----
-        $script:GlobalStrips += [pscustomobject]@{ Abs = $abs }
+        # record the value the strip will READ after this view: in apply mode
+        # it is set to $desired; in dry run it keeps its current value
+        $readVal = $s.V
+        if ($Apply) { $readVal = $desired }
+        $script:GlobalStrips += [pscustomobject]@{ Abs = $abs; V = $readVal }
         if ($Apply) {
             $res = Set-OutCombo $s $desired
             if (-not $res.Ok) { throw "Failed at mic @abs$abs : $($res.Detail)" }
