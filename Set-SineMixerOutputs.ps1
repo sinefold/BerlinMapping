@@ -202,6 +202,32 @@ function Get-StableScan {
     return $s2
 }
 
+function Measure-ContentShift {
+    # Actual content movement between two scans (px, positive = scrolled right).
+    # Matches strips by value and votes on the per-pair X delta, so a scroll
+    # clamped at the end of the mixer content (which moves less than the
+    # requested notches x step) is measured exactly instead of estimated.
+    # Returns $null when too few strips agree (caller falls back to the
+    # deterministic estimate).
+    param($before, $after)
+    $votes = @{}
+    foreach ($b in $before.Strips) {
+        foreach ($a in $after.Strips) {
+            if ($a.V -ne $b.V) { continue }
+            $d = [int]$b.X - [int]$a.X
+            if ($d -lt 0) { continue }   # content never moves right in the rightward walk
+            if (-not $votes.ContainsKey($d)) { $votes[$d] = 0 }
+            $votes[$d]++
+        }
+    }
+    $best = $null; $bestCount = 0
+    foreach ($k in $votes.Keys) {
+        if ($votes[$k] -gt $bestCount) { $bestCount = $votes[$k]; $best = [int]$k }
+    }
+    if ($bestCount -lt 2) { return $null }
+    return $best
+}
+
 function Measure-ScrollDelta {
     # Scrolls right and measures the settled content movement (px). Returns 0
     # only if a 1-notch AND a 3-notch wheel both fail to move anything (the
@@ -467,6 +493,7 @@ if ($delta -gt 0) {
 }
 
 # ---- single rightward pass ----
+try {
 $viewCount = 0
 if ($delta -eq 0) {
     & $processView (Get-MixerScan)
@@ -481,7 +508,16 @@ if ($delta -eq 0) {
         Invoke-MixerScroll $scan $ScrollNotches
         $after = Get-StableScan
         if ((Get-PositionSig $after) -eq $sigBefore) { $idle++ }
-        else { $script:Offset += $delta * $ScrollNotches }
+        else {
+            # Measure the real movement instead of assuming notches x step:
+            # the final scroll toward the right end of the mixer content is
+            # clamped by SINE (moves far less than requested), and a wrong
+            # estimate here desyncs the offset by hundreds of px - Sync-Offset's
+            # tight window then locks onto a spurious grid re-alignment.
+            $shift = Measure-ContentShift $scan $after
+            if ($null -eq $shift) { $shift = $delta * $ScrollNotches }
+            $script:Offset += $shift
+        }
     }
 }
 if ($delta -gt 0) {
@@ -497,6 +533,8 @@ if ($delta -gt 0) {
     }
 }
 
+}
+finally {
 # ---- report ----
 ""
 "=== SINE mixer output assignment ($mode) ==="
@@ -522,4 +560,5 @@ if ($Apply) {
     }
 } else {
     "$wrong of $($script:PlanRows.Count) strips need changing. Re-run with -Apply. ($([int]$sw.Elapsed.TotalSeconds)s)"
+}
 }
