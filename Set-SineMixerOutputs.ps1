@@ -116,7 +116,7 @@ function Get-MixerScan {
         try {
             $v = ($el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value
             if ($v -match '^\d+/\d+ out$') {
-                $strips += [pscustomobject]@{ X = [int]$el.Current.BoundingRectangle.X; V = $v; El = $el }
+                $strips += [pscustomobject]@{ X = [int]$el.Current.BoundingRectangle.X; V = $v; El = $el; Rid = (($el.GetRuntimeId()) -join '.') }
             }
         } catch {}
     }
@@ -127,7 +127,7 @@ function Get-MixerScan {
             try {
                 $v = ($el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value
                 if ($v -match '^\d+/\d+ out$') {
-                    $strips += [pscustomobject]@{ X = [int]$el.Current.BoundingRectangle.X; V = $v; El = $el }
+                    $strips += [pscustomobject]@{ X = [int]$el.Current.BoundingRectangle.X; V = $v; El = $el; Rid = (($el.GetRuntimeId()) -join '.') }
                 }
             } catch {}
         }
@@ -204,12 +204,35 @@ function Get-StableScan {
 
 function Measure-ContentShift {
     # Actual content movement between two scans (px, positive = scrolled right).
-    # Matches strips by value and votes on the per-pair X delta, so a scroll
-    # clamped at the end of the mixer content (which moves less than the
-    # requested notches x step) is measured exactly instead of estimated.
-    # Returns $null when too few strips agree (caller falls back to the
-    # deterministic estimate).
+    # Primary: match strips by UIA element identity (RuntimeId), which is stable
+    # across scrolling and immune to combo VALUES changing between the scans -
+    # in Apply mode the walk assigns new values mid-pass, so identity pairs no
+    # longer agree by value, and value matching can pair strips across
+    # articulations, reporting a shift off by whole articulation widths
+    # (e.g. 448 - 2*214.5 = 19 px) and desyncing the offset by ~429 px.
+    # Fallback: value voting (read-only walks / ids unavailable). Returns $null
+    # when too few strips agree (caller falls back to the step estimate).
     param($before, $after)
+
+    $byId = @{}
+    foreach ($a in $after.Strips) { if ($a.Rid) { $byId[$a.Rid] = $a } }
+    $deltas = @{}
+    foreach ($b in $before.Strips) {
+        if (-not $b.Rid) { continue }
+        $a = $byId[$b.Rid]
+        if (-not $a) { continue }
+        $d = [int]$b.X - [int]$a.X
+        if ($d -lt 0) { continue }   # content never moves right in the rightward walk
+        if (-not $deltas.ContainsKey($d)) { $deltas[$d] = 0 }
+        $deltas[$d]++
+    }
+    $best = $null; $bestCount = 0
+    foreach ($k in $deltas.Keys) {
+        if ($deltas[$k] -gt $bestCount) { $bestCount = $deltas[$k]; $best = [int]$k }
+    }
+    if ($bestCount -ge 2) { return $best }
+
+    # fallback: vote on same-value pair deltas (see header for its limits)
     $votes = @{}
     foreach ($b in $before.Strips) {
         foreach ($a in $after.Strips) {
